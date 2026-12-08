@@ -356,3 +356,125 @@ def test_impact_report_distinguishes_snapshot_from_current_status_and_graph_togg
         for g in (g_cur_src, g_cur_nosrc, g_hist_src, g_hist_nosrc):
             ids = {n["id"] for n in g["nodes"]}
             assert all(e["source"] in ids and e["target"] in ids for e in g["edges"])
+
+
+def test_concurrent_analysis_and_write_no_sqlite_locked_and_no_tx_during_nli(
+    db_session_factory, tmp_path: Path
+) -> None:
+    """Concurrent writes during NLI must not open a stale SQLite snapshot or raise database is locked."""
+    import threading
+
+    database_url, _engine, session_factory = db_session_factory
+    settings = Settings(
+        environment="test",
+        database_url=database_url,
+        model_cache_dir=str(tmp_path / "empty_cache"),
+        ai_offline_only=True,
+    )
+
+    nli_entered = threading.Event()
+    proceed_nli = threading.Event()
+    observed_in_tx_during_nli: list[bool] = []
+
+    class _SyncSignalingNLIBackend(Phase3FakeNLIBackend):
+        def __init__(self, check_db) -> None:
+            super().__init__()
+            self._check_db = check_db
+
+        def predict(self, premise: str, hypothesis: str, *, max_input_chars: int):
+            observed_in_tx_during_nli.append(self._check_db.in_transaction())
+            nli_entered.set()
+            assert proceed_nli.wait(timeout=5.0)
+            return super().predict(premise, hypothesis, max_input_chars=max_input_chars)
+
+    from app.schemas.memory import MemoryIngestRequest
+    from app.schemas.source import SourceCreateRequest
+    from app.services.ai.analysis_service import analyze_memory_claim_sync
+    from app.services.ingestion_service import ingest_memory_claim
+    from app.services.source_service import create_source
+
+    with session_factory() as setup_db:
+        src = create_source(
+            setup_db,
+            SourceCreateRequest(name="conc-src", source_type="system", trust_weight=0.9),
+        )
+        base = ingest_memory_claim(
+            setup_db,
+            MemoryIngestRequest(
+                entity_name="ConcHost",
+                entity_type="server",
+                predicate="python_version",
+                value="3.10",
+                statement="ConcHost runs Python 3.10.",
+                context={"environment": "production"},
+                source_id=src.id,
+                original_text="ConcHost runs Python 3.10.",
+            ),
+            idempotency_key="conc-base",
+        )
+        challenger = ingest_memory_claim(
+            setup_db,
+            MemoryIngestRequest(
+                entity_name="ConcHost",
+                entity_type="server",
+                predicate="python_version",
+                value="3.12",
+                statement="ConcHost runs Python 3.12.",
+                context={"environment": "production"},
+                source_id=src.id,
+                original_text="ConcHost runs Python 3.12.",
+            ),
+            idempotency_key="conc-challenger",
+        )
+        src_id = src.id
+        challenger_id = challenger.memory.id
+        assert base.memory.id != challenger_id
+
+    errors: list[BaseException] = []
+    analysis_ids: list[str] = []
+
+    def _run_analysis() -> None:
+        with session_factory() as db_a:
+            registry = ModelRegistry(
+                settings,
+                embedding_backend=Phase3FakeEmbeddingBackend(),
+                nli_backend=_SyncSignalingNLIBackend(db_a),
+            )
+            try:
+                an = analyze_memory_claim_sync(
+                    db_a,
+                    memory_id=challenger_id,
+                    registry=registry,
+                    settings=settings,
+                )
+                analysis_ids.append(an.id)
+            except BaseException as exc:  # pragma: no cover - surfaced in assertion
+                errors.append(exc)
+
+    t = threading.Thread(target=_run_analysis)
+    t.start()
+    assert nli_entered.wait(timeout=5.0)
+
+    # While NLI is running on Thread A, commit a concurrent write on Thread B
+    with session_factory() as db_b:
+        ingest_memory_claim(
+            db_b,
+            MemoryIngestRequest(
+                entity_name="OtherHost",
+                entity_type="server",
+                predicate="python_version",
+                value="3.11",
+                statement="OtherHost runs Python 3.11.",
+                context={"environment": "production"},
+                source_id=src_id,
+                original_text="OtherHost runs Python 3.11.",
+            ),
+            idempotency_key="conc-other",
+        )
+
+    proceed_nli.set()
+    t.join(timeout=10.0)
+    assert not t.is_alive()
+    assert errors == []
+    assert len(analysis_ids) == 1
+    assert observed_in_tx_during_nli and all(flag is False for flag in observed_in_tx_during_nli)

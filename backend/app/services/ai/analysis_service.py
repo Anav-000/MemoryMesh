@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.canonical import compute_text_sha256
 from app.core.config import Settings
 from app.core.exceptions import AppError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.analysis import AnalysisCandidateComparison, ClaimAnalysis
 from app.models.audit_event import AuditEvent
 from app.models.enums import (
@@ -230,9 +232,58 @@ def _serialize_nli(nli: BidirectionalNLIResult) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _EntitySnapshot:
+    canonical_name: str
+    entity_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MemorySnapshot:
+    """Detached value snapshot so NLI inference never touches SQLAlchemy ORM state."""
+
+    id: str
+    entity_id: str
+    entity: _EntitySnapshot | None
+    normalized_predicate: str
+    value_json: Any
+    statement: str
+    context_json: dict[str, Any]
+    valid_from: datetime
+    valid_to: datetime | None
+    recorded_from: datetime
+    version_number: int
+    status: str
+
+
+def _snapshot_memory(mem: MemoryFact) -> _MemorySnapshot:
+    entity_snap = (
+        _EntitySnapshot(
+            canonical_name=mem.entity.canonical_name,
+            entity_type=mem.entity.entity_type,
+        )
+        if mem.entity is not None
+        else None
+    )
+    return _MemorySnapshot(
+        id=mem.id,
+        entity_id=mem.entity_id,
+        entity=entity_snap,
+        normalized_predicate=mem.normalized_predicate,
+        value_json=mem.value_json,
+        statement=mem.statement,
+        context_json=dict(mem.context_json or {}),
+        valid_from=mem.valid_from,
+        valid_to=mem.valid_to,
+        recorded_from=mem.recorded_from,
+        version_number=mem.version_number,
+        status=mem.status,
+    )
+
+
 def _compute_analysis_artifacts(
     *,
-    incoming: MemoryFact,
+    incoming: _MemorySnapshot,
     incoming_embedding_payload: dict[str, object] | None,
     incoming_vector: Any,
     retrieved_candidates: list[RetrievedCandidate],
@@ -391,16 +442,29 @@ def analyze_memory_claim_sync(
         settings=settings,
     )
 
-    # End read transaction cleanly before CPU-intensive NLI inference
+    # Materialize plain snapshots before ending the read transaction so CPU-bound
+    # NLI inference never triggers lazy reloads or holds a stale SQLite snapshot.
+    incoming_snap = _snapshot_memory(incoming)
+    incoming_hash = compute_text_sha256(format_canonical_claim_text(incoming_snap))  # type: ignore[arg-type]
+    candidate_snaps = [
+        RetrievedCandidate(
+            memory=_snapshot_memory(item.memory),  # type: ignore[arg-type]
+            semantic_similarity=item.semantic_similarity,
+            selection_reasons=item.selection_reasons,
+            exact_entity_predicate=item.exact_entity_predicate,
+            same_entity=item.same_entity,
+        )
+        for item in retrieved_candidates
+    ]
     db.rollback()
 
     # 5-10. Execute directional NLI, context, temporal, and structured evaluation
     try:
         computed = _compute_analysis_artifacts(
-            incoming=incoming,
+            incoming=incoming_snap,
             incoming_embedding_payload=incoming_emb_payload,
             incoming_vector=incoming_vector,
-            retrieved_candidates=retrieved_candidates,
+            retrieved_candidates=candidate_snaps,
             embedding_backend=embedding_backend,
             nli_backend=nli_backend,
             settings=settings,
@@ -415,93 +479,93 @@ def analyze_memory_claim_sync(
         ) from exc
 
     duration_ms = round((perf_counter() - start_time) * 1000, 2)
-    incoming_hash = compute_text_sha256(format_canonical_claim_text(incoming))
     now = datetime.now(UTC)
 
     # 11-12. Persist embedding updates, ClaimAnalysis, candidate comparisons, and AuditEvent in short txn
-    try:
-        if incoming_emb_payload is not None:
-            upsert_memory_embedding(db, incoming_emb_payload)
-        for cand_payload in candidate_emb_payloads:
-            upsert_memory_embedding(db, cand_payload)
+    with sqlite_write_lock(db):
+        try:
+            if incoming_emb_payload is not None:
+                upsert_memory_embedding(db, incoming_emb_payload)
+            for cand_payload in candidate_emb_payloads:
+                upsert_memory_embedding(db, cand_payload)
 
-        analysis = ClaimAnalysis(
-            incoming_memory_id=incoming.id,
-            incoming_version_number=incoming.version_number,
-            incoming_content_hash=incoming_hash,
-            embedding_model_id=computed["embedding_model_id"],
-            embedding_model_revision=computed["embedding_model_revision"],
-            nli_model_id=computed["nli_model_id"],
-            nli_model_revision=computed["nli_model_revision"],
-            analysis_config_version=settings.ai_analysis_config_version,
-            overall_classification=computed["overall_classification"],
-            explanations_json=computed["explanations"],
-            candidate_count=len(computed["candidate_records"]),
-            duration_ms=duration_ms,
-            status=AnalysisStatus.COMPLETED.value,
-            error_detail=None,
-            created_at=now,
-        )
-        db.add(analysis)
-        db.flush()
+            analysis = ClaimAnalysis(
+                incoming_memory_id=incoming_snap.id,
+                incoming_version_number=incoming_snap.version_number,
+                incoming_content_hash=incoming_hash,
+                embedding_model_id=computed["embedding_model_id"],
+                embedding_model_revision=computed["embedding_model_revision"],
+                nli_model_id=computed["nli_model_id"],
+                nli_model_revision=computed["nli_model_revision"],
+                analysis_config_version=settings.ai_analysis_config_version,
+                overall_classification=computed["overall_classification"],
+                explanations_json=computed["explanations"],
+                candidate_count=len(computed["candidate_records"]),
+                duration_ms=duration_ms,
+                status=AnalysisStatus.COMPLETED.value,
+                error_detail=None,
+                created_at=now,
+            )
+            db.add(analysis)
+            db.flush()
 
-        for cand_rec in computed["candidate_records"]:
+            for cand_rec in computed["candidate_records"]:
+                db.add(
+                    AnalysisCandidateComparison(
+                        analysis_id=analysis.id,
+                        candidate_memory_id=cand_rec["candidate_memory_id"],
+                        candidate_version_number=cand_rec["candidate_version_number"],
+                        candidate_content_hash=cand_rec["candidate_content_hash"],
+                        rank_order=cand_rec["rank_order"],
+                        selection_reasons_json=cand_rec["selection_reasons"],
+                        semantic_similarity=cand_rec["semantic_similarity"],
+                        nli_result_json=cand_rec["nli_result"],
+                        context_comparison_json=cand_rec["context_comparison"],
+                        temporal_comparison_json=cand_rec["temporal_comparison"],
+                        structured_comparison_json=cand_rec["structured_comparison"],
+                        classification=cand_rec["classification"],
+                        explanation=cand_rec["explanation"],
+                    )
+                )
+
             db.add(
-                AnalysisCandidateComparison(
-                    analysis_id=analysis.id,
-                    candidate_memory_id=cand_rec["candidate_memory_id"],
-                    candidate_version_number=cand_rec["candidate_version_number"],
-                    candidate_content_hash=cand_rec["candidate_content_hash"],
-                    rank_order=cand_rec["rank_order"],
-                    selection_reasons_json=cand_rec["selection_reasons"],
-                    semantic_similarity=cand_rec["semantic_similarity"],
-                    nli_result_json=cand_rec["nli_result"],
-                    context_comparison_json=cand_rec["context_comparison"],
-                    temporal_comparison_json=cand_rec["temporal_comparison"],
-                    structured_comparison_json=cand_rec["structured_comparison"],
-                    classification=cand_rec["classification"],
-                    explanation=cand_rec["explanation"],
+                AuditEvent(
+                    event_type="claim_analyzed",
+                    memory_id=incoming_snap.id,
+                    request_id=request_id,
+                    created_at=now,
+                    event_data={
+                        "analysis_id": analysis.id,
+                        "overall_classification": analysis.overall_classification,
+                        "candidate_count": analysis.candidate_count,
+                        "embedding_model_id": analysis.embedding_model_id,
+                        "nli_model_id": analysis.nli_model_id,
+                        "duration_ms": duration_ms,
+                        "memory_status_unchanged": incoming_snap.status,
+                    },
                 )
             )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
 
-        db.add(
-            AuditEvent(
-                event_type="claim_analyzed",
-                memory_id=incoming.id,
-                request_id=request_id,
-                created_at=now,
-                event_data={
-                    "analysis_id": analysis.id,
-                    "overall_classification": analysis.overall_classification,
-                    "candidate_count": analysis.candidate_count,
-                    "embedding_model_id": analysis.embedding_model_id,
-                    "nli_model_id": analysis.nli_model_id,
-                    "duration_ms": duration_ms,
-                    "memory_status_unchanged": incoming.status,
-                },
+        loaded = db.scalar(
+            select(ClaimAnalysis)
+            .options(
+                selectinload(ClaimAnalysis.incoming_memory).selectinload(MemoryFact.entity),
+                selectinload(ClaimAnalysis.candidate_results)
+                .selectinload(AnalysisCandidateComparison.candidate_memory)
+                .selectinload(MemoryFact.entity),
+                selectinload(ClaimAnalysis.candidate_results)
+                .selectinload(AnalysisCandidateComparison.candidate_memory)
+                .selectinload(MemoryFact.evidences)
+                .selectinload(Evidence.source),
             )
+            .where(ClaimAnalysis.id == analysis.id)
         )
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-
-    loaded = db.scalar(
-        select(ClaimAnalysis)
-        .options(
-            selectinload(ClaimAnalysis.incoming_memory).selectinload(MemoryFact.entity),
-            selectinload(ClaimAnalysis.candidate_results)
-            .selectinload(AnalysisCandidateComparison.candidate_memory)
-            .selectinload(MemoryFact.entity),
-            selectinload(ClaimAnalysis.candidate_results)
-            .selectinload(AnalysisCandidateComparison.candidate_memory)
-            .selectinload(MemoryFact.evidences)
-            .selectinload(Evidence.source),
-        )
-        .where(ClaimAnalysis.id == analysis.id)
-    )
-    assert loaded is not None
-    return loaded
+        assert loaded is not None
+        return loaded
 
 
 def get_analysis_by_id(db: Session, analysis_id: UUID) -> ClaimAnalysis:

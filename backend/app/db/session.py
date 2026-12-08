@@ -1,7 +1,9 @@
 """Database engine, session factory, and connectivity check utilities."""
 
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+import threading
 from time import perf_counter
 
 from sqlalchemy import Engine, create_engine, event, text
@@ -9,6 +11,35 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import ensure_sqlite_directory, get_settings
+
+_SQLITE_WRITE_LOCK = threading.RLock()
+_SQLITE_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def sqlite_write_lock(db: Session) -> Iterator[None]:
+    """Serialize SQLite write transactions in-process to prevent WAL snapshot upgrade locks."""
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    if dialect != "sqlite":
+        yield
+        return
+
+    depth = getattr(_SQLITE_LOCK_DEPTH, "value", 0)
+    with _SQLITE_WRITE_LOCK:
+        _SQLITE_LOCK_DEPTH.value = depth + 1
+        try:
+            # Drop any stale read snapshot started before acquiring the write lock.
+            if (
+                depth == 0
+                and db.in_transaction()
+                and not db.new
+                and not db.dirty
+                and not db.deleted
+            ):
+                db.rollback()
+            yield
+        finally:
+            _SQLITE_LOCK_DEPTH.value = depth
 
 
 @dataclass(frozen=True, slots=True)

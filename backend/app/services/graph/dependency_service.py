@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.audit_event import AuditEvent
 from app.models.enums import RelationshipType
 from app.models.evidence import Evidence
@@ -124,6 +125,28 @@ def register_dependency(
     request_id: str | None = None,
 ) -> tuple[MemoryRelationship, MemoryFact, MemoryFact]:
     """Validate and register `dependent depends_on prerequisite` atomically."""
+    with sqlite_write_lock(db):
+        return _register_dependency_tx(
+            db,
+            dependent_memory_id=dependent_memory_id,
+            prerequisite_memory_id=prerequisite_memory_id,
+            version_pinned=version_pinned,
+            rationale=rationale,
+            metadata=metadata,
+            request_id=request_id,
+        )
+
+
+def _register_dependency_tx(
+    db: Session,
+    *,
+    dependent_memory_id: UUID,
+    prerequisite_memory_id: UUID,
+    version_pinned: bool = False,
+    rationale: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> tuple[MemoryRelationship, MemoryFact, MemoryFact]:
     dep_mem = load_memory_full(db, str(dependent_memory_id))
     if dep_mem is None:
         raise NotFoundError(

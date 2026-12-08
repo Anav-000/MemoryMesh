@@ -17,6 +17,7 @@ from app.core.canonical import (
     normalize_predicate,
 )
 from app.core.exceptions import ConflictError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.audit_event import AuditEvent
 from app.models.entity import Entity
 from app.models.enums import IngestionStatus, MemoryStatus
@@ -143,6 +144,23 @@ def ingest_memory_claim(
     and `confidence_method=None`. No semantic deduplication or AI contradiction
     resolution is performed in Phase 1.
     """
+    with sqlite_write_lock(db):
+        return _ingest_memory_claim_tx(
+            db,
+            payload,
+            idempotency_key=idempotency_key,
+            request_id=request_id,
+        )
+
+
+def _ingest_memory_claim_tx(
+    db: Session,
+    payload: MemoryIngestRequest,
+    *,
+    idempotency_key: str | None = None,
+    request_id: str | None = None,
+) -> MemoryIngestResponse:
+    """Execute transactional ingestion inside the SQLite write lock."""
     # 1-2. Verify registered provenance source exists without altering trust_weight.
     source = db.scalar(select(Source).where(Source.id == str(payload.source_id)))
     if source is None:

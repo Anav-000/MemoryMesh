@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.audit_event import AuditEvent
 from app.models.source import Source
 from app.schemas.source import SourceCreateRequest
@@ -22,6 +23,16 @@ def create_source(
     request_id: str | None = None,
 ) -> Source:
     """Register a new provenance source with configured heuristic trust weight."""
+    with sqlite_write_lock(db):
+        return _create_source_tx(db, payload, request_id=request_id)
+
+
+def _create_source_tx(
+    db: Session,
+    payload: SourceCreateRequest,
+    *,
+    request_id: str | None = None,
+) -> Source:
     existing = db.scalar(select(Source).where(Source.name == payload.name))
     if existing is not None:
         raise ConflictError(

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.audit_event import AuditEvent
 from app.models.decision import ReconciliationDecision
 from app.models.enums import (
@@ -782,6 +783,28 @@ def resolve_impact_review(
     request_id: str | None = None,
 ) -> tuple[ImpactReportItem, MemoryFact, MemoryFact, AuditEvent]:
     """Resolve an outstanding impacted review with verified evidence or audited human review."""
+    with sqlite_write_lock(db):
+        return _resolve_impact_review_tx(
+            db,
+            report_item_id=report_item_id,
+            review_outcome=review_outcome,
+            resolution_rationale=resolution_rationale,
+            reconciling_memory_id=reconciling_memory_id,
+            human_review_confirmed=human_review_confirmed,
+            request_id=request_id,
+        )
+
+
+def _resolve_impact_review_tx(
+    db: Session,
+    *,
+    report_item_id: UUID,
+    review_outcome: str,
+    resolution_rationale: str,
+    reconciling_memory_id: UUID | None = None,
+    human_review_confirmed: bool = False,
+    request_id: str | None = None,
+) -> tuple[ImpactReportItem, MemoryFact, MemoryFact, AuditEvent]:
     item = db.scalar(
         select(ImpactReportItem)
         .options(selectinload(ImpactReportItem.report))

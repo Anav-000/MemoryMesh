@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.canonical import compute_text_sha256
 from app.core.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError
+from app.db.session import sqlite_write_lock
 from app.models.analysis import ClaimAnalysis
 from app.models.audit_event import AuditEvent
 from app.models.decision import ReconciliationDecision
@@ -88,6 +89,26 @@ def preview_reconciliation_decision(
     policy_options: ReconciliationPolicyOptions | None = None,
 ) -> ReconciliationDecision:
     """Create a persistent, non-mutating reconciliation decision preview."""
+    with sqlite_write_lock(db):
+        return _preview_reconciliation_decision_tx(
+            db,
+            memory_id=memory_id,
+            analysis_id=analysis_id,
+            settings=settings,
+            request_id=request_id,
+            policy_options=policy_options,
+        )
+
+
+def _preview_reconciliation_decision_tx(
+    db: Session,
+    *,
+    memory_id: UUID,
+    analysis_id: UUID,
+    settings: Settings,
+    request_id: str | None = None,
+    policy_options: ReconciliationPolicyOptions | None = None,
+) -> ReconciliationDecision:
     incoming = _load_memory_full(db, str(memory_id))
     if incoming is None:
         raise NotFoundError(
@@ -269,6 +290,22 @@ def apply_reconciliation_decision(
 
     Returns `(decision, idempotent_replay)`.
     """
+    with sqlite_write_lock(db):
+        return _apply_reconciliation_decision_tx(
+            db,
+            decision_id=decision_id,
+            settings=settings,
+            request_id=request_id,
+        )
+
+
+def _apply_reconciliation_decision_tx(
+    db: Session,
+    *,
+    decision_id: UUID,
+    settings: Settings,
+    request_id: str | None = None,
+) -> tuple[ReconciliationDecision, bool]:
     decision = db.scalar(
         select(ReconciliationDecision).where(
             ReconciliationDecision.id == str(decision_id)

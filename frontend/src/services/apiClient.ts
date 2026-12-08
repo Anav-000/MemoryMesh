@@ -38,7 +38,7 @@ import type { HealthResponse, ReadinessResponse } from "../types/system";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 const REQUEST_TIMEOUT_MS = 15000;
-const ANALYSIS_TIMEOUT_MS = 60000;
+const ANALYSIS_TIMEOUT_MS = 120000;
 
 interface StructuredErrorPayload {
   error?: {

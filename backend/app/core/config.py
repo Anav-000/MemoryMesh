@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     ai_max_input_chars: int = Field(default=2000, ge=128, le=10000)
     ai_max_candidates: int = Field(default=10, ge=1, le=50)
     ai_semantic_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
-    ai_inference_concurrency: int = Field(default=2, ge=1, le=8)
+    ai_inference_concurrency: int = Field(default=1, ge=1, le=8)
     ai_analysis_config_version: str = "phase2-v1.0.0"
 
     # Phase 3 Reconciliation Policy Settings
