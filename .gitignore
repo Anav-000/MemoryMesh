@@ -1,0 +1,80 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.crt
+*secrets*
+credentials.json
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+backend/.venv/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Databases & local data
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+backend/data/
+data/
+
+# Local AI model caches & weights (never commit)
+backend/.model_cache/
+.model_cache/
+.cache/huggingface/
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Node / Frontend & generated builds
+frontend/node_modules/
+node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/coverage/
+frontend/.vite/
+.vite/
+.eslintcache
+*.tsbuildinfo
+dist/
+build/
+*.local
+npm-debug.log*
+
+# Editors & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs & temporary test artifacts
+*.log
+logs/
+.tmp/
+tmp/
+*.tmp
+playwright-report/
+test-results/
+.playwright/
+.playwright-mcp/
+.npm_audit_*.json
