@@ -78,3 +78,5 @@ test-results/
 .playwright/
 .playwright-mcp/
 .npm_audit_*.json
+
+frontend/vite.config.ts.timestamp-*.mjs
